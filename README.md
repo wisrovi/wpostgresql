@@ -23,7 +23,7 @@
         <img src="https://static.pepy.tech/personalized-badge/wpostgresql?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads">
     </a>
     <a href="https://github.com/wisrovi/wpostgresql/blob/main/LTS_POLICY.md">
-        <img src="https://img.shields.io/badge/LTS-1.0.0-green" alt="LTS Version">
+        <img src="https://img.shields.io/badge/version-1.6.1-green" alt="Current Version">
     </a>
 </p>
 
@@ -31,7 +31,7 @@
 
 ## Key Features
 
-- **Enterprise Forensic Audit Engine** — Automatic creation and tracking of `_forensic_audit_log` (Ghost Table) storing before/after JSON snapshots and user audit metadata for all CRUD operations
+- **Enterprise Forensic Audit Engine (Advanced Forensic Mode)** — Automatic `_forensic_audit_log` (Ghost Table) snapshots, soft-delete (`99`), and opt-in reuse of custom primary keys (`id_agents`), integer status fields (`status_agent`), and audit synonyms (`created_by`, `updated_by`, `deleted_by`) without duplicating `id`/`status` or overwriting business `user_id` FKs
 - **Multi-Table Management** — Manage multiple database tables seamlessly from a single `WPostgreSQL([User, Product, Order])` instance with `db[User]` indexing, `db.product` attribute access, and auto-routing
 - **Pydantic Integration** — Define database schemas using Pydantic v2 models with automatic type validation
 - **Auto Table Synchronization** — Tables are created and updated automatically based on model changes
@@ -145,35 +145,44 @@ wpostgresql/
 │   ├── 11_timestamps/
 │   ├── 12_raw_sql/
 │   ├── 13_soft_delete/
-│   └── 14_relationships/
+│   ├── 14_relationships/
+│   ├── 15_backups/
+│   ├── 16_forensic_fields/    # Advanced Forensic Mode (single & multi-table)
+│   ├── 17_multi_table/
+│   ├── 18_ghost_table_audit/
+│   ├── 19_forensic_multi_table_backup/
+│   └── 20_database_views/
 ├── test/                    # Unit and integration tests
 │   └── ...
 ├── docker/                  # Docker configuration
 │   ├── docker-compose.yaml
 │   └── Dockerfile.postgress
-├── pyproject.toml          # Project configuration
+├── pyproject.toml           # Project configuration
 └── README.md
 ```
 
 ### System Workflow
 
-```mermaid
-flowchart TD
-    A[Developer defines Pydantic Model] --> B[WPostgreSQL Instance Created]
-    B --> C{Table Exists?}
-    C -->|No| D[TableSync creates table]
-    C -->|Yes| E[Column sync check]
-    D --> F[Schema synchronized]
-    E -->|New columns detected| G[Add missing columns]
-    E -->|No changes| H[Ready for operations]
-    G --> F
-    F --> H
-    H --> I[CRUD Operations Available]
-    I --> J[insert/get/update/delete]
-    J --> K[Query Builder constructs SQL]
-    K --> L[Connection Pool]
-    L --> M[PostgreSQL Database]
-    M --> N[Results returned as Pydantic models]
+```text
+[Pydantic Model]
+       │
+       ▼
+[WPostgreSQL(Model, db_config, forensic=..., auto_detect_forensic_columns=...)]
+       │
+       ├──► Resolve PK & Forensic Columns (id / id_*, status / int status_*, audit synonyms)
+       │
+       ├──► TableSync / AsyncTableSync
+       │       ├── Table missing  ──► CREATE TABLE IF NOT EXISTS (...)
+       │       └── Table exists   ──► Inspect information_schema.columns
+       │                              ├── Protect existing physical id/status columns
+       │                              └── ALTER TABLE ADD COLUMN (only new fields)
+       │
+       ▼
+[Type-Safe CRUD & Multi-Table Routing]
+  insert() / get() / get_all() / update() / delete() / backup_to_sqlite()
+       │
+       ├──► Connection Pool (psycopg_pool) ──► PostgreSQL 13+
+       └──► Ghost Table (_forensic_audit_log) when forensic=True
 ```
 
 ## Configuration
@@ -185,8 +194,8 @@ Create a configuration dictionary:
 ```python
 DB_CONFIG = {
     "dbname": "your_database",
-    "user": "your_user",
-    "password": "your_password",
+    "user": "<your_username>",
+    "password": "<your_password>",
     "host": "localhost",
     "port": 5432,
 }
@@ -423,7 +432,7 @@ PYTHONPATH=src pytest test/unit/
 
 | Metric | Status |
 |--------|--------|
-| Version | 1.0.0 (LTS) |
+| Version | 1.6.1 |
 | Pylint Score | > 9.5 |
 | Bandit Security | Passing |
 | mypy Type Check | Passing |
