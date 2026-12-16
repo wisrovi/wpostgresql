@@ -110,7 +110,7 @@ graph TD
 | `13_soft_delete/` | Soft delete pattern |
 | `14_relationships/` | Table relationships |
 | `15_backups/` | SQLite backup via wsqlite |
-| `16_forensic_fields/` | Automatic audit forensic tracking |
+| `16_forensic_fields/` | Advanced Forensic Mode (custom `id_*`/`status_*`, audit tracking, multi-table FKs) |
 | `17_multi_table/` | Multi-table management & auto-routing |
 | `18_ghost_table_audit/` | Enterprise Ghost Table audit log (_forensic_audit_log) |
 | `19_forensic_multi_table_backup/` | Multi-Table Forensic Audit & SQLite Backup |
