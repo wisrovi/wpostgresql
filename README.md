@@ -344,35 +344,52 @@ sql_file = export_to_sql_script([User, Product, Order], DB_CONFIG, "reconstruct_
 # Async: await export_to_sql_script_async([User, Product, Order], DB_CONFIG, "reconstruct_db.sql")
 ```
 
-### Forensic Audit & Soft Delete
+### Forensic Audit & Soft Delete (Advanced Forensic Mode)
 
-Track user actions (`create_by`, `create_in`, `update_by`, `update_in`, `delete_by`, `delete_in`) and automatically soft-delete records (`status=99`):
+**wpostgresql** supports **Advanced Forensic Mode** (superseding the legacy fixed-column forensic model while remaining 100% backward-compatible with `ForensicModel` and existing tables). It tracks user actions (`create_by`, `create_in`, `update_by`, `update_in`, `delete_by`, `delete_in`) and soft-deletes records (`99`), while allowing you to reuse your own domain column names instead of creating duplicate `id` or `status` columns:
+
+- **Custom Primary Key Variants**: Reuse `id_agents`, `id_tasks`, etc. via `description="primary"`, `__id_column__`, or `auto_detect_forensic_columns=True` (without synthesizing a duplicate `id` column).
+- **Custom Soft-Delete Status Variants**: Reuse integer status fields such as `status_agent: int = 1` (or `__status_column__`), while keeping business text/boolean statuses (e.g., `agent_state: str`) untouched.
+- **Audit User Synonyms & Business FK Safety**: Supports 1:1 integer audit synonyms (`created_by`, `updated_by`, `deleted_by`) without ever overwriting business foreign keys like `user_id`.
+- **Multi-Table FK Resolution & Legacy Lock-In**: Foreign keys targeting a model with `id_agents` automatically resolve to `REFERENCES agent(id_agents)`, and existing physical tables with legacy `id`/`status` remain protected.
 
 ```python
-from wpostgresql import WPostgreSQL, ForensicModel
+from typing import Optional
+from pydantic import BaseModel, Field
+from wpostgresql import WPostgreSQL
 
-# Inheriting from ForensicModel automatically enables forensic audit tracking
-class Document(ForensicModel):
-    id: int
-    title: str
+# Advanced Forensic Mode: reuses id_agents and status_agent without duplicate columns
+class Agent(BaseModel):
+    id_agents: Optional[int] = Field(default=None, description="primary")
+    name: str
+    status_agent: int = 1        # Used for forensic soft delete (1=active, 99=deleted)
+    agent_state: str = "IDLE"    # Business text status (never touched by forensic mode)
+    user_id: int                 # Business FK (never overwritten by create_by/delete_by)
 
-db = WPostgreSQL(Document, DB_CONFIG)
+db = WPostgreSQL(
+    Agent,
+    DB_CONFIG,
+    forensic=True,
+    auto_detect_forensic_columns=True,
+)
 
 # Insert with user ID tracking (defaults to 1 if omitted)
-db.insert(Document(id=1, title="Report"), user_id=42)
+agent = db.insert(Agent(name="Alpha", user_id=500), user_id=42)
 
 # Update with user ID tracking
-db.update(1, Document(id=1, title="Report V2"), user_id=99)
+db.update(agent.id_agents, Agent(id_agents=agent.id_agents, name="Alpha V2", user_id=500), user_id=99)
 
-# Soft delete (sets status=99, delete_by=777, delete_in=UTC_NOW)
-db.delete(1, user_id=777)
+# Soft delete (sets status_agent=99, delete_by=777, delete_in=UTC_NOW; user_id=500 stays intact)
+db.delete(agent.id_agents, user_id=777)
 
-# Standard query automatically excludes soft-deleted records (WHERE status != 99)
-active_docs = db.get_all()  # []
+# Standard query automatically excludes soft-deleted records (WHERE status_agent != 99)
+active_agents = db.get_all()  # []
 
 # Query including soft-deleted records
-all_docs = db.get_all(include_deleted=True)  # [Document(id=1, status=99, ...)]
+all_agents = db.get_all(include_deleted=True)  # [Agent(id_agents=1, status_agent=99, ...)]
 ```
+
+> **Backward Compatibility**: Inheriting from `ForensicModel` with standard `id` and `status` continues to work identically (`01_standard_vs_forensic.py` and `02_forensic_crud.py`). See [examples/16_forensic_fields/](examples/16_forensic_fields/) for single-table and multi-table examples.
 
 ### CLI Commands
 
