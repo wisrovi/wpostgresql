@@ -7,6 +7,11 @@ from typing import Any, Optional, Union
 import wsqlite
 
 
+def _resolve_repo_id_col(repo: Any) -> str:
+    raw = getattr(repo, "id_column", "id")
+    return raw if isinstance(raw, str) else "id"
+
+
 def backup_to_sqlite(
     repo: Any, sqlite_path: Union[str, Path], update: bool = False
 ) -> int:
@@ -33,17 +38,19 @@ def backup_to_sqlite(
         )
         existing_records = sqlite_db.get_all()
         if existing_records:
+            id_col = _resolve_repo_id_col(repo)
             existing_ids = [
-                rec.id
+                getattr(rec, id_col)
                 for rec in existing_records
-                if hasattr(rec, "id") and rec.id is not None
+                if hasattr(rec, id_col) and getattr(rec, id_col) is not None
             ]
             if existing_ids:
                 sqlite_db.delete_many(existing_ids)
             else:
                 for rec in existing_records:
-                    if hasattr(rec, "id") and rec.id is not None:
-                        sqlite_db.delete(rec.id)
+                    val = getattr(rec, id_col, None)
+                    if val is not None:
+                        sqlite_db.delete(val)
         if records:
             sqlite_db.insert_many(records)
         return len(records) if records else 0
@@ -97,17 +104,19 @@ async def backup_to_sqlite_async(
         )
         existing_records = sqlite_db.get_all()
         if existing_records:
+            id_col = _resolve_repo_id_col(repo)
             existing_ids = [
-                rec.id
+                getattr(rec, id_col)
                 for rec in existing_records
-                if hasattr(rec, "id") and rec.id is not None
+                if hasattr(rec, id_col) and getattr(rec, id_col) is not None
             ]
             if existing_ids:
                 sqlite_db.delete_many(existing_ids)
             else:
                 for rec in existing_records:
-                    if hasattr(rec, "id") and rec.id is not None:
-                        sqlite_db.delete(rec.id)
+                    val = getattr(rec, id_col, None)
+                    if val is not None:
+                        sqlite_db.delete(val)
         if records:
             sqlite_db.insert_many(records)
         return len(records) if records else 0
@@ -368,7 +377,12 @@ def restore_from_sqlite(
     if clear_existing:
         existing_pg = repo.get_all()
         if existing_pg:
-            existing_ids = [r.id for r in existing_pg if hasattr(r, "id") and r.id is not None]
+            id_col = _resolve_repo_id_col(repo)
+            existing_ids = [
+                getattr(r, id_col)
+                for r in existing_pg
+                if hasattr(r, id_col) and getattr(r, id_col) is not None
+            ]
             if existing_ids:
                 repo.delete_many(existing_ids, hard=True)
 
@@ -425,7 +439,12 @@ async def restore_from_sqlite_async(
     if clear_existing:
         existing_pg = await repo.get_all_async()
         if existing_pg:
-            existing_ids = [r.id for r in existing_pg if hasattr(r, "id") and r.id is not None]
+            id_col = _resolve_repo_id_col(repo)
+            existing_ids = [
+                getattr(r, id_col)
+                for r in existing_pg
+                if hasattr(r, id_col) and getattr(r, id_col) is not None
+            ]
             if existing_ids:
                 await repo.delete_many_async(existing_ids, hard=True)
 
