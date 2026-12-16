@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-16
+
+### Added
+- **Advanced Forensic Mode (`auto_detect_forensic_columns` & `forensic_mapping`)**: Opt-in support for reusing custom primary key variants (e.g., `id_agents`), integer soft-delete status variants (`status_agent: int`), and 1:1 audit actor synonyms (`created_by`, `updated_by`, `deleted_by`) without creating duplicate `id` or `status` columns.
+- **Explicit Model Column Metadata**: Support for `__id_column__`, `__status_column__`, `__forensic_columns__`, `description="primary"`, and `json_schema_extra={"forensic_id": True | "forensic_status": True}`.
+- **Physical Table Lock-In Guard**: Existing PostgreSQL tables with physical `id` or `status` columns stay locked to those columns for zero-downtime backward compatibility.
+- **Multi-Table Foreign Key PK Resolution**: Foreign keys targeting models with custom primary keys automatically resolve to the referenced model's PK column.
+- **Kill Switch**: Environment variable `WPOSTGRESQL_AUTO_DETECT_FORENSIC=0` to disable variant auto-detection without code changes.
+- **Examples & Tests**: Added `examples/16_forensic_fields/03_custom_forensic_columns.py`, `examples/16_forensic_fields/04_custom_forensic_multitable.py`, unit tests, and integration tests.
+
+---
+
 ## [1.5.0] - 2026-09-30
 
 ### Added
