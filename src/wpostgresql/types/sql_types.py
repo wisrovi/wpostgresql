@@ -1,7 +1,7 @@
 """SQL type mapping from Pydantic to PostgreSQL."""
 
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from uuid import UUID
 
 
@@ -25,7 +25,9 @@ def get_field_foreign_type(field: Any) -> Any:
     return None
 
 
-def resolve_foreign_key_sql(field: Any) -> Optional[str]:
+def resolve_foreign_key_sql(
+    field: Any, pk_resolver: Optional[Callable[[type], str]] = None
+) -> Optional[str]:
     """Resolve REFERENCES clause for a foreign key field definition."""
     fk = get_field_foreign_key(field)
     if fk is None:
@@ -38,10 +40,10 @@ def resolve_foreign_key_sql(field: Any) -> Optional[str]:
             tbl, col = fk, "id"
     elif hasattr(fk, "__tablename__"):
         tbl = fk.__tablename__
-        col = "id"
+        col = pk_resolver(fk) if pk_resolver else "id"
     elif hasattr(fk, "__name__"):
         tbl = fk.__name__.lower()
-        col = "id"
+        col = pk_resolver(fk) if (pk_resolver and isinstance(fk, type)) else "id"
     else:
         tbl = str(fk).lower()
         col = "id"
@@ -56,7 +58,9 @@ def resolve_foreign_key_sql(field: Any) -> Optional[str]:
     return f"REFERENCES {tbl}({col}){extra_constraint}"
 
 
-def get_sql_type(field: Any) -> str:
+def get_sql_type(
+    field: Any, pk_resolver: Optional[Callable[[type], str]] = None
+) -> str:
     """Convert Pydantic field type to PostgreSQL type.
 
     Maps Pydantic types to PostgreSQL types:
@@ -110,7 +114,7 @@ def get_sql_type(field: Any) -> str:
     if "not null" in description:
         constraints.append("NOT NULL")
 
-    fk_sql = resolve_foreign_key_sql(field)
+    fk_sql = resolve_foreign_key_sql(field, pk_resolver=pk_resolver)
     if fk_sql:
         constraints.append(fk_sql)
 
