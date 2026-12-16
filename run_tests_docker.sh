@@ -7,4 +7,4 @@ docker run --rm \
   -v "$(pwd):/app" \
   -w /app \
   python:3.11-slim \
-  bash -c "pip install -e .[dev] loguru pytest psycopg[binary] pydantic && pytest test/unit/"
+  bash -c "pip install -e .[dev] loguru pytest pytest-mock pytest-asyncio wsqlite psycopg[binary] pydantic && pytest test/unit/"
