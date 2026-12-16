@@ -1,7 +1,7 @@
 """Main repository class for PostgreSQL operations."""
 
 import logging
-import re
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
@@ -15,23 +15,16 @@ from wpostgresql.core.connection import (
     get_connection,
     get_transaction,
 )
+from wpostgresql.core.metadata import (
+    ForensicColumnConfig,
+    resolve_id_column,
+    resolve_model_columns,
+    validate_identifier,
+)
 from wpostgresql.core.sync import TableSync, sort_models_by_dependencies
-from wpostgresql.exceptions import OperationError, SQLInjectionError, TransactionError
+from wpostgresql.exceptions import OperationError, TransactionError
 
 logger = logging.getLogger(__name__)
-
-
-def validate_identifier(identifier: str) -> None:
-    """Validate SQL identifier to prevent SQL injection.
-
-    Args:
-        identifier: Table or column name to validate.
-
-    Raises:
-        SQLInjectionError: If identifier contains invalid characters.
-    """
-    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", identifier):
-        raise SQLInjectionError(f"Invalid identifier: {identifier}")
 
 
 class ForensicModel(BaseModel):
@@ -83,6 +76,9 @@ class WPostgreSQL:
             Union[list[type[BaseModel]], tuple[type[BaseModel], ...]]
         ] = None,
         model: Optional[type[BaseModel]] = None,
+        auto_detect_forensic_columns: bool = False,
+        forensic_mapping: Optional[dict] = None,
+        _pk_resolver: Optional[Callable[[type], str]] = None,
     ):
         """Initialize WPostgreSQL repository or multitabla database manager.
 
@@ -93,6 +89,8 @@ class WPostgreSQL:
             forensic: Optional boolean to explicitly enable or disable forensic audit columns.
             models: Optional list of Pydantic model classes for multi-table mode.
             model: Optional single Pydantic model class for single-table mode.
+            auto_detect_forensic_columns: Auto-detect custom id_* / int status_* / audit synonyms.
+            forensic_mapping: Optional explicit column mapping dictionary.
         """
         from wpostgresql.core.connection import DEFAULT_POOL_CONFIG
 
@@ -114,9 +112,20 @@ class WPostgreSQL:
                 "db_config dictionary must be provided to initialize WPostgreSQL."
             )
 
+        env_auto = os.getenv("WPOSTGRESQL_AUTO_DETECT_FORENSIC")
+        if env_auto is not None and env_auto.strip().lower() in {"0", "false", "no"}:
+            auto_detect_forensic_columns = False
+
         self.db_config = resolved_db_config
         self.pool_config = pool_config or DEFAULT_POOL_CONFIG
         self.forensic_setting = forensic
+        self.auto_detect_forensic_columns = auto_detect_forensic_columns
+        self.forensic_mapping = forensic_mapping or {}
+        self.id_column = "id"
+        self.status_column = "status"
+        self.create_by_column = "create_by"
+        self.update_by_column = "update_by"
+        self.delete_by_column = "delete_by"
 
         self._repositories: dict[Union[type[BaseModel], str], "WPostgreSQL"] = {}
         self._repositories_by_name: dict[str, "WPostgreSQL"] = {}
@@ -149,11 +158,42 @@ class WPostgreSQL:
             else:
                 self.forensic = forensic
 
+            self._column_config: ForensicColumnConfig = resolve_model_columns(
+                resolved_model,
+                table_name=self.table_name,
+                forensic=self.forensic,
+                forensic_mapping=self.forensic_mapping,
+                auto_detect=self.auto_detect_forensic_columns,
+            )
+            for warn_msg in self._column_config.warnings:
+                logger.warning(warn_msg)
+
+            pk_resolver = _pk_resolver or (
+                lambda fk_model: resolve_id_column(
+                    fk_model,
+                    forensic_mapping=self._resolve_model_mapping(fk_model),
+                    auto_detect=self.auto_detect_forensic_columns,
+                )[0]
+            )
+
             self._sync = TableSync(
-                resolved_model, self.db_config, self.pool_config, forensic=self.forensic
+                resolved_model,
+                self.db_config,
+                self.pool_config,
+                forensic=self.forensic,
+                column_config=self._column_config,
+                auto_detect_forensic_columns=self.auto_detect_forensic_columns,
+                forensic_mapping=self._resolve_model_mapping(resolved_model),
+                pk_resolver=pk_resolver,
             )
             self._sync.create_if_not_exists()
             self._sync.sync_with_model()
+
+            self.id_column = self._column_config.id_column
+            self.status_column = self._column_config.status_column
+            self.create_by_column = self._column_config.create_by_column
+            self.update_by_column = self._column_config.update_by_column
+            self.delete_by_column = self._column_config.delete_by_column
             self._register_repository_references(resolved_model, self)
         else:
             self.is_multi_table = True
@@ -162,24 +202,60 @@ class WPostgreSQL:
             self.forensic = False
             self._sync = None
 
+    def _resolve_model_mapping(self, model: type) -> dict[str, str]:
+        """Extract model-specific forensic mapping dictionary if configured."""
+        if model in self.forensic_mapping and isinstance(self.forensic_mapping[model], dict):
+            return self.forensic_mapping[model]
+        tbl = getattr(model, "__view_name__", getattr(model, "__tablename__", model.__name__.lower()))
+        if tbl in self.forensic_mapping and isinstance(self.forensic_mapping[tbl], dict):
+            return self.forensic_mapping[tbl]
+        if all(isinstance(v, str) for v in self.forensic_mapping.values()):
+            return self.forensic_mapping
+        return {}
+
+    def _resolve_fk_pk(self, fk_model: type) -> str:
+        """Resolve primary key column for a referenced model across multi-table registries."""
+        if fk_model in self._repositories:
+            return self._repositories[fk_model].id_column
+        return resolve_id_column(
+            fk_model,
+            forensic_mapping=self._resolve_model_mapping(fk_model),
+            auto_detect=self.auto_detect_forensic_columns,
+        )[0]
+
     def register_model(
-        self, model: type[BaseModel], forensic: Optional[bool] = None
+        self,
+        model: type[BaseModel],
+        forensic: Optional[bool] = None,
+        auto_detect_forensic_columns: Optional[bool] = None,
+        forensic_mapping: Optional[dict] = None,
     ) -> "WPostgreSQL":
         """Register a model and create/sync its table in multi-table mode.
 
         Args:
             model: Pydantic BaseModel class defining the table schema.
             forensic: Optional boolean to override forensic audit setting for this table.
+            auto_detect_forensic_columns: Optional override for variant auto-detection.
+            forensic_mapping: Optional explicit column mapping for this table.
 
         Returns:
             WPostgreSQL: The single-table repository instance for the registered model.
         """
         use_forensic = forensic if forensic is not None else self.forensic_setting
+        use_auto = (
+            auto_detect_forensic_columns
+            if auto_detect_forensic_columns is not None
+            else self.auto_detect_forensic_columns
+        )
+        use_mapping = forensic_mapping if forensic_mapping is not None else self.forensic_mapping
         repo = WPostgreSQL(
             model=model,
             db_config=self.db_config,
             pool_config=self.pool_config,
             forensic=use_forensic,
+            auto_detect_forensic_columns=use_auto,
+            forensic_mapping=use_mapping,
+            _pk_resolver=self._resolve_fk_pk,
         )
         self._register_repository_references(model, repo)
         return repo
@@ -316,10 +392,10 @@ class WPostgreSQL:
             else:
                 kwargs[key] = self._default_value(key)
         instance = self.model(**kwargs)
-        if "id" in row_dict and "id" not in self.model.model_fields:
-            object.__setattr__(instance, "id", row_dict["id"])
+        if self.id_column in row_dict and self.id_column not in self.model.model_fields:
+            object.__setattr__(instance, self.id_column, row_dict[self.id_column])
             try:
-                instance.__dict__["id"] = row_dict["id"]
+                instance.__dict__[self.id_column] = row_dict[self.id_column]
             except Exception:
                 pass
         return instance
@@ -471,20 +547,22 @@ class WPostgreSQL:
         data_dict = {k: v for k, v in data.model_dump().items() if v is not None}
         if self.forensic:
             if user_id is not None:
-                data_dict["create_by"] = user_id
+                data_dict[self.create_by_column] = user_id
             else:
                 data_dict.setdefault(
-                    "create_by",
-                    getattr(data, "create_by", 1) or 1,
+                    self.create_by_column,
+                    getattr(data, self.create_by_column, 1) or 1,
                 )
             data_dict.setdefault("create_in", datetime.now(timezone.utc))
-            data_dict.setdefault("status", getattr(data, "status", 1) or 1)
+            data_dict.setdefault(
+                self.status_column, getattr(data, self.status_column, 1) or 1
+            )
 
         fields = ", ".join(data_dict.keys())
         placeholders = ", ".join(["%s"] * len(data_dict))
         values = tuple(data_dict.values())
 
-        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders}) RETURNING id"
+        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders}) RETURNING {self.id_column}"
         inserted_id = None
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -492,7 +570,7 @@ class WPostgreSQL:
                 row = cursor.fetchone()
                 if row:
                     inserted_id = row[0]
-                rec_id = data_dict.get("id", inserted_id)
+                rec_id = data_dict.get(self.id_column, inserted_id)
                 if self.forensic:
                     self._record_ghost_audit(
                         cursor=cursor,
@@ -505,9 +583,9 @@ class WPostgreSQL:
             conn.commit()
 
         if inserted_id is not None:
-            object.__setattr__(data, "id", inserted_id)
+            object.__setattr__(data, self.id_column, inserted_id)
             try:
-                data.__dict__["id"] = inserted_id
+                data.__dict__[self.id_column] = inserted_id
             except Exception:
                 pass
         return data
@@ -522,7 +600,9 @@ class WPostgreSQL:
         Returns:
             Optional[BaseModel]: Matching model instance if found, None otherwise.
         """
-        results = self.get_by_field(include_deleted=include_deleted, id=record_id)
+        results = self.get_by_field(
+            include_deleted=include_deleted, **{self.id_column: record_id}
+        )
         return results[0] if results else None
 
     def get_all(self, include_deleted: bool = False) -> list[BaseModel]:
@@ -535,7 +615,9 @@ class WPostgreSQL:
             List[BaseModel]: A list of model instances populated from the database.
         """
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
         query = f"SELECT * FROM {self.table_name}{where_clause}"
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
@@ -560,8 +642,8 @@ class WPostgreSQL:
         conditions = []
         values = []
 
-        if self.forensic and not include_deleted and "status" not in filters:
-            conditions.append("status != %s")
+        if self.forensic and not include_deleted and self.status_column not in filters:
+            conditions.append(f"{self.status_column} != %s")
             values.append(99)
 
         for key, val in filters.items():
@@ -590,17 +672,19 @@ class WPostgreSQL:
         """Update a record in the database."""
         if getattr(self.model, "__view_query__", None):
             raise OperationError("Database Views are read-only and do not support update operations.")
-        old_records = self.get_by_field(id=record_id, include_deleted=True)
+        old_records = self.get_by_field(
+            include_deleted=True, **{self.id_column: record_id}
+        )
         old_data = old_records[0].model_dump() if old_records else None
 
         data_dict = data.model_dump()
         if self.forensic:
-            data_dict["update_by"] = user_id if user_id is not None else 1
+            data_dict[self.update_by_column] = user_id if user_id is not None else 1
             data_dict["update_in"] = datetime.now(timezone.utc)
 
         fields = ", ".join(f"{key} = %s" for key in data_dict)
         values = tuple(data_dict.values()) + (record_id,)
-        query = f"UPDATE {self.table_name} SET {fields} WHERE id = %s"
+        query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
 
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -622,20 +706,27 @@ class WPostgreSQL:
         """Delete a record from the database by its ID."""
         if getattr(self.model, "__view_query__", None):
             raise OperationError("Database Views are read-only and do not support delete operations.")
-        old_records = self.get_by_field(id=record_id, include_deleted=True)
+        old_records = self.get_by_field(
+            include_deleted=True, **{self.id_column: record_id}
+        )
         old_data = old_records[0].model_dump() if old_records else None
 
         if self.forensic and not hard:
             action_type = "SOFT_DELETE"
-            query = f"UPDATE {self.table_name} SET status = 99, delete_by = %s, delete_in = %s WHERE id = %s"
+            query = (
+                f"UPDATE {self.table_name} SET {self.status_column} = 99, "
+                f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+            )
             now = datetime.now(timezone.utc)
             uid = user_id if user_id is not None else 1
             values = (uid, now, record_id)
             new_data = dict(old_data) if old_data else {}
-            new_data.update({"status": 99, "delete_by": uid, "delete_in": now})
+            new_data.update(
+                {self.status_column: 99, self.delete_by_column: uid, "delete_in": now}
+            )
         else:
             action_type = "HARD_DELETE"
-            query = f"DELETE FROM {self.table_name} WHERE id = %s"
+            query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
             values = (record_id,)
             new_data = None
 
@@ -675,7 +766,7 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
 
         if order_by:
@@ -726,7 +817,7 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
         query = f"SELECT COUNT(*) FROM {self.table_name}{where_clause}"
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
@@ -757,7 +848,7 @@ class WPostgreSQL:
             validate_identifier(field)
 
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
 
         if group_by:
@@ -807,15 +898,17 @@ class WPostgreSQL:
             d = {k: v for k, v in data.model_dump().items() if v is not None}
             if self.forensic:
                 d.setdefault(
-                    "create_by",
+                    self.create_by_column,
                     (
                         user_id
                         if user_id is not None
-                        else getattr(data, "create_by", 1) or 1
+                        else getattr(data, self.create_by_column, 1) or 1
                     ),
                 )
                 d.setdefault("create_in", datetime.now(timezone.utc))
-                d.setdefault("status", getattr(data, "status", 1) or 1)
+                d.setdefault(
+                    self.status_column, getattr(data, self.status_column, 1) or 1
+                )
             data_dicts.append(d)
 
         fields = ", ".join(data_dicts[0].keys())
@@ -853,11 +946,11 @@ class WPostgreSQL:
                 for data, record_id in updates:
                     data_dict = data.model_dump()
                     if self.forensic:
-                        data_dict["update_by"] = user_id if user_id is not None else 1
+                        data_dict[self.update_by_column] = user_id if user_id is not None else 1
                         data_dict["update_in"] = datetime.now(timezone.utc)
                     fields = ", ".join(f"{key} = %s" for key in data_dict)
                     values = tuple(data_dict.values()) + (record_id,)
-                    query = f"UPDATE {self.table_name} SET {fields} WHERE id = %s"
+                    query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
                     cursor.execute(query, values)
                     total_updated += cursor.rowcount
             conn.commit()
@@ -886,14 +979,17 @@ class WPostgreSQL:
             with conn.cursor() as cursor:
                 for record_id in record_ids:
                     if self.forensic and not hard:
-                        query = f"UPDATE {self.table_name} SET status = 99, delete_by = %s, delete_in = %s WHERE id = %s"
+                        query = (
+                            f"UPDATE {self.table_name} SET {self.status_column} = 99, "
+                            f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                        )
                         values = (
                             user_id if user_id is not None else 1,
                             datetime.now(timezone.utc),
                             record_id,
                         )
                     else:
-                        query = f"DELETE FROM {self.table_name} WHERE id = %s"
+                        query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
                         values = (record_id,)
                     cursor.execute(query, values)
             conn.commit()
@@ -970,11 +1066,13 @@ class WPostgreSQL:
         data_dict = {k: v for k, v in data.model_dump().items() if v is not None}
         if self.forensic:
             data_dict.setdefault(
-                "create_by",
-                user_id if user_id is not None else getattr(data, "create_by", 1) or 1,
+                self.create_by_column,
+                user_id if user_id is not None else getattr(data, self.create_by_column, 1) or 1,
             )
             data_dict.setdefault("create_in", datetime.now(timezone.utc))
-            data_dict.setdefault("status", getattr(data, "status", 1) or 1)
+            data_dict.setdefault(
+                self.status_column, getattr(data, self.status_column, 1) or 1
+            )
 
         fields = ", ".join(data_dict.keys())
         placeholders = ", ".join(["%s"] * len(data_dict))
@@ -997,7 +1095,7 @@ class WPostgreSQL:
             List[BaseModel]: List of model instances.
         """
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
         query = f"SELECT * FROM {self.table_name}{where_clause}"
         conn = await get_async_connection(self.db_config)
@@ -1025,8 +1123,8 @@ class WPostgreSQL:
         conditions = []
         values = []
 
-        if self.forensic and not include_deleted and "status" not in filters:
-            conditions.append("status != %s")
+        if self.forensic and not include_deleted and self.status_column not in filters:
+            conditions.append(f"{self.status_column} != %s")
             values.append(99)
 
         for key, val in filters.items():
@@ -1058,12 +1156,12 @@ class WPostgreSQL:
         """
         data_dict = data.model_dump()
         if self.forensic:
-            data_dict["update_by"] = user_id if user_id is not None else 1
+            data_dict[self.update_by_column] = user_id if user_id is not None else 1
             data_dict["update_in"] = datetime.now(timezone.utc)
 
         fields = ", ".join(f"{key} = %s" for key in data_dict)
         values = tuple(data_dict.values()) + (record_id,)
-        query = f"UPDATE {self.table_name} SET {fields} WHERE id = %s"
+        query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
 
         conn = await get_async_connection(self.db_config)
         async with conn:
@@ -1082,14 +1180,17 @@ class WPostgreSQL:
             hard: If True, performs physical DELETE FROM queries instead of soft-delete.
         """
         if self.forensic and not hard:
-            query = f"UPDATE {self.table_name} SET status = 99, delete_by = %s, delete_in = %s WHERE id = %s"
+            query = (
+                f"UPDATE {self.table_name} SET {self.status_column} = 99, "
+                f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+            )
             values = (
                 user_id if user_id is not None else 1,
                 datetime.now(timezone.utc),
                 record_id,
             )
         else:
-            query = f"DELETE FROM {self.table_name} WHERE id = %s"
+            query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
             values = (record_id,)
 
         conn = await get_async_connection(self.db_config)
@@ -1120,7 +1221,7 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
 
         if order_by:
@@ -1172,7 +1273,7 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            " WHERE status != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
         )
         query = f"SELECT COUNT(*) FROM {self.table_name}{where_clause}"
         conn = await get_async_connection(self.db_config)
@@ -1198,15 +1299,17 @@ class WPostgreSQL:
             d = {k: v for k, v in data.model_dump().items() if v is not None}
             if self.forensic:
                 d.setdefault(
-                    "create_by",
+                    self.create_by_column,
                     (
                         user_id
                         if user_id is not None
-                        else getattr(data, "create_by", 1) or 1
+                        else getattr(data, self.create_by_column, 1) or 1
                     ),
                 )
                 d.setdefault("create_in", datetime.now(timezone.utc))
-                d.setdefault("status", getattr(data, "status", 1) or 1)
+                d.setdefault(
+                    self.status_column, getattr(data, self.status_column, 1) or 1
+                )
             data_dicts.append(d)
 
         fields = ", ".join(data_dicts[0].keys())
@@ -1246,11 +1349,11 @@ class WPostgreSQL:
                 for data, record_id in updates:
                     data_dict = data.model_dump()
                     if self.forensic:
-                        data_dict["update_by"] = user_id if user_id is not None else 1
+                        data_dict[self.update_by_column] = user_id if user_id is not None else 1
                         data_dict["update_in"] = datetime.now(timezone.utc)
                     fields = ", ".join(f"{key} = %s" for key in data_dict)
                     values = tuple(data_dict.values()) + (record_id,)
-                    query = f"UPDATE {self.table_name} SET {fields} WHERE id = %s"
+                    query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
                     await cursor.execute(query, values)
                     total_updated += cursor.rowcount
             await conn.commit()
@@ -1280,14 +1383,17 @@ class WPostgreSQL:
             async with conn.cursor() as cursor:
                 for record_id in record_ids:
                     if self.forensic and not hard:
-                        query = f"UPDATE {self.table_name} SET status = 99, delete_by = %s, delete_in = %s WHERE id = %s"
+                        query = (
+                            f"UPDATE {self.table_name} SET {self.status_column} = 99, "
+                            f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                        )
                         values = (
                             user_id if user_id is not None else 1,
                             datetime.now(timezone.utc),
                             record_id,
                         )
                     else:
-                        query = f"DELETE FROM {self.table_name} WHERE id = %s"
+                        query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
                         values = (record_id,)
                     await cursor.execute(query, values)
             conn.commit()
