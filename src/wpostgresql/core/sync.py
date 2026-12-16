@@ -1,9 +1,13 @@
 """Table synchronization with Pydantic models."""
 
-from typing import Optional
+import logging
+from typing import Callable, Optional
 
 from wpostgresql.core.connection import get_async_connection, get_connection
+from wpostgresql.core.metadata import ForensicColumnConfig, resolve_model_columns
 from wpostgresql.types.sql_types import get_field_foreign_key, get_sql_type
+
+logger = logging.getLogger(__name__)
 
 
 FORENSIC_COLUMNS = {
@@ -15,6 +19,111 @@ FORENSIC_COLUMNS = {
     "delete_in": "TIMESTAMP WITH TIME ZONE DEFAULT NULL",
     "status": "INTEGER DEFAULT 1",
 }
+
+
+def _resolved_forensic_columns(column_config: ForensicColumnConfig) -> dict[str, str]:
+    """Return FORENSIC_COLUMNS mapped to the resolved column names."""
+    col_map = column_config.forensic_column_map
+    return {
+        col_map.get(k, k): sql_def for k, sql_def in FORENSIC_COLUMNS.items()
+    }
+
+
+def _apply_physical_table_guard(
+    existing_columns: set[str],
+    column_config: ForensicColumnConfig,
+    forensic: bool,
+    has_explicit_id: bool,
+    has_explicit_status: bool,
+    table_name: str,
+) -> None:
+    """Protect existing physical tables from silent PK or status column switching."""
+    if not existing_columns:
+        return
+    if (
+        not has_explicit_id
+        and column_config.id_column != "id"
+        and "id" in existing_columns
+    ):
+        logger.warning(
+            "Table '%s' already has physical column 'id'; keeping 'id' instead of '%s' "
+            "for backward compatibility. Pass forensic_mapping={'id': '%s'} to override.",
+            table_name,
+            column_config.id_column,
+            column_config.id_column,
+        )
+        column_config.id_column = "id"
+
+    if (
+        forensic
+        and not has_explicit_status
+        and column_config.status_column != "status"
+        and "status" in existing_columns
+    ):
+        logger.warning(
+            "Table '%s' already has physical column 'status'; keeping 'status' instead of '%s' "
+            "for backward compatibility. Pass forensic_mapping={'status': '%s'} to override.",
+            table_name,
+            column_config.status_column,
+            column_config.status_column,
+        )
+        column_config.status_column = "status"
+
+
+def _build_create_field_defs(
+    model: type,
+    forensic: bool,
+    column_config: ForensicColumnConfig,
+    pk_resolver: Optional[Callable[[type], str]] = None,
+) -> list[str]:
+    """Build SQL column definitions for CREATE TABLE IF NOT EXISTS."""
+    field_defs = []
+    if (
+        column_config.id_column == "id"
+        and "id" not in model.model_fields
+    ):
+        field_defs.append("id SERIAL PRIMARY KEY")
+
+    for field, typ in model.model_fields.items():
+        sql_type = get_sql_type(typ, pk_resolver=pk_resolver)
+        if field == column_config.id_column:
+            if sql_type.startswith("INTEGER") and get_field_foreign_key(typ) is None:
+                sql_type = sql_type.replace("INTEGER", "SERIAL", 1)
+            if "PRIMARY KEY" not in sql_type:
+                sql_type = f"{sql_type} PRIMARY KEY".strip()
+        field_defs.append(f"{field} {sql_type}")
+
+    if forensic:
+        present_fields = set(model.model_fields.keys())
+        if column_config.id_column == "id":
+            present_fields.add("id")
+        for f_name, f_sql in _resolved_forensic_columns(column_config).items():
+            if f_name not in present_fields:
+                field_defs.append(f"{f_name} {f_sql}")
+
+    return field_defs
+
+
+def _build_sync_expected_types(
+    model: type,
+    forensic: bool,
+    column_config: ForensicColumnConfig,
+    pk_resolver: Optional[Callable[[type], str]] = None,
+) -> dict[str, str]:
+    """Return expected column name -> SQL type mapping for ALTER TABLE sync."""
+    expected: dict[str, str] = {}
+    if column_config.id_column == "id" and "id" not in model.model_fields:
+        expected["id"] = "SERIAL PRIMARY KEY"
+
+    for field, typ in model.model_fields.items():
+        expected[field] = f"{get_sql_type(typ, pk_resolver=pk_resolver)} DEFAULT NULL"
+
+    if forensic:
+        for f_name, f_sql in _resolved_forensic_columns(column_config).items():
+            if f_name not in expected:
+                expected[f_name] = f_sql
+
+    return expected
 
 
 def get_model_dependencies(model: type) -> set[str]:
@@ -88,16 +197,29 @@ class TableSync:
         db_config: dict,
         pool_config: Optional[dict] = None,
         forensic: bool = False,
+        column_config: Optional[ForensicColumnConfig] = None,
+        auto_detect_forensic_columns: bool = False,
+        forensic_mapping: Optional[dict] = None,
+        pk_resolver: Optional[Callable[[type], str]] = None,
     ):
         """Initialize table sync."""
         self.model = model
         self.db_config = db_config
         self.pool_config = pool_config
         self.forensic = forensic
+        self.forensic_mapping = forensic_mapping or {}
+        self.pk_resolver = pk_resolver
         self.table_name = getattr(
             model,
             "__view_name__",
             getattr(model, "__tablename__", model.__name__.lower()),
+        )
+        self.column_config = column_config or resolve_model_columns(
+            model,
+            table_name=self.table_name,
+            forensic=forensic,
+            forensic_mapping=self.forensic_mapping,
+            auto_detect=auto_detect_forensic_columns,
         )
 
     def create_audit_table_if_not_exists(self):
@@ -132,23 +254,15 @@ class TableSync:
                 conn.commit()
             return
 
-        field_defs = []
-
-        # Auto-synthesize Primary Key id column if not defined in Pydantic model
-        if "id" not in self.model.model_fields:
-            field_defs.append("id SERIAL PRIMARY KEY")
-
-        for field, typ in self.model.model_fields.items():
-            field_defs.append(f"{field} {get_sql_type(typ)}")
-
         if self.forensic:
             self.create_audit_table_if_not_exists()
-            model_fields = set(self.model.model_fields.keys())
-            if "id" not in model_fields:
-                model_fields.add("id")
-            for f_name, f_sql in FORENSIC_COLUMNS.items():
-                if f_name not in model_fields:
-                    field_defs.append(f"{f_name} {f_sql}")
+
+        field_defs = _build_create_field_defs(
+            self.model,
+            self.forensic,
+            self.column_config,
+            pk_resolver=self.pk_resolver,
+        )
 
         fields = ", ".join(field_defs)
         query = f"CREATE TABLE IF NOT EXISTS {self.table_name} ({fields})"
@@ -169,28 +283,28 @@ class TableSync:
             rows = cursor.fetchall()
             existing_columns = {row[0] for row in rows}
 
-        model_fields = set(self.model.model_fields.keys())
-        if "id" not in model_fields:
-            model_fields.add("id")
+        _apply_physical_table_guard(
+            existing_columns=existing_columns,
+            column_config=self.column_config,
+            forensic=self.forensic,
+            has_explicit_id=bool(self.forensic_mapping.get("id") or getattr(self.model, "__id_column__", None)),
+            has_explicit_status=bool(self.forensic_mapping.get("status") or getattr(self.model, "__status_column__", None)),
+            table_name=self.table_name,
+        )
 
-        if self.forensic:
-            expected_fields = model_fields | set(FORENSIC_COLUMNS.keys())
-        else:
-            expected_fields = model_fields
-
-        new_fields = expected_fields - existing_columns
+        expected = _build_sync_expected_types(
+            self.model,
+            self.forensic,
+            self.column_config,
+            pk_resolver=self.pk_resolver,
+        )
+        new_fields = set(expected.keys()) - existing_columns
 
         if new_fields:
             with get_connection(self.db_config) as conn:
                 with conn.cursor() as cursor:
                     for field in new_fields:
-                        if field in FORENSIC_COLUMNS:
-                            field_type = FORENSIC_COLUMNS[field]
-                        elif field == "id":
-                            field_type = "SERIAL PRIMARY KEY"
-                        else:
-                            field_type = f"{get_sql_type(self.model.model_fields[field])} DEFAULT NULL"
-                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {field_type}"
+                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {expected[field]}"
                         cursor.execute(alter_query)
                 conn.commit()
 
@@ -282,6 +396,10 @@ class AsyncTableSync:
         db_config: dict,
         pool_config: Optional[dict] = None,
         forensic: bool = False,
+        column_config: Optional[ForensicColumnConfig] = None,
+        auto_detect_forensic_columns: bool = False,
+        forensic_mapping: Optional[dict] = None,
+        pk_resolver: Optional[Callable[[type], str]] = None,
     ):
         """Initialize async table sync.
 
@@ -290,12 +408,25 @@ class AsyncTableSync:
             db_config: PostgreSQL connection configuration.
             pool_config: Optional pool configuration dictionary.
             forensic: Whether forensic audit columns are enabled.
+            column_config: Optional pre-resolved forensic/PK column configuration.
+            auto_detect_forensic_columns: Whether to auto-detect id/status column variants.
+            forensic_mapping: Optional explicit column mapping dictionary.
+            pk_resolver: Optional callback to resolve referenced model PK columns.
         """
         self.model = model
         self.db_config = db_config
         self.pool_config = pool_config
         self.forensic = forensic
+        self.forensic_mapping = forensic_mapping or {}
+        self.pk_resolver = pk_resolver
         self.table_name = getattr(model, "__tablename__", model.__name__.lower())
+        self.column_config = column_config or resolve_model_columns(
+            model,
+            table_name=self.table_name,
+            forensic=forensic,
+            forensic_mapping=self.forensic_mapping,
+            auto_detect=auto_detect_forensic_columns,
+        )
 
     async def _get_async_conn(self):
         """Get an async connection from the pool.
@@ -307,20 +438,12 @@ class AsyncTableSync:
 
     async def create_if_not_exists_async(self):
         """Create the table if it doesn't exist (async)."""
-        field_defs = []
-        if "id" not in self.model.model_fields:
-            field_defs.append("id SERIAL PRIMARY KEY")
-
-        for field, typ in self.model.model_fields.items():
-            field_defs.append(f"{field} {get_sql_type(typ)}")
-
-        if self.forensic:
-            model_fields = set(self.model.model_fields.keys())
-            if "id" not in model_fields:
-                model_fields.add("id")
-            for f_name, f_sql in FORENSIC_COLUMNS.items():
-                if f_name not in model_fields:
-                    field_defs.append(f"{f_name} {f_sql}")
+        field_defs = _build_create_field_defs(
+            self.model,
+            self.forensic,
+            self.column_config,
+            pk_resolver=self.pk_resolver,
+        )
 
         fields = ", ".join(field_defs)
         query = f"CREATE TABLE IF NOT EXISTS {self.table_name} ({fields})"
@@ -341,28 +464,28 @@ class AsyncTableSync:
             rows = await cursor.fetchall()
             existing_columns = {row[0] for row in rows}
 
-        model_fields = set(self.model.model_fields.keys())
-        if "id" not in model_fields:
-            model_fields.add("id")
+        _apply_physical_table_guard(
+            existing_columns=existing_columns,
+            column_config=self.column_config,
+            forensic=self.forensic,
+            has_explicit_id=bool(self.forensic_mapping.get("id") or getattr(self.model, "__id_column__", None)),
+            has_explicit_status=bool(self.forensic_mapping.get("status") or getattr(self.model, "__status_column__", None)),
+            table_name=self.table_name,
+        )
 
-        if self.forensic:
-            expected_fields = model_fields | set(FORENSIC_COLUMNS.keys())
-        else:
-            expected_fields = model_fields
-
-        new_fields = expected_fields - existing_columns
+        expected = _build_sync_expected_types(
+            self.model,
+            self.forensic,
+            self.column_config,
+            pk_resolver=self.pk_resolver,
+        )
+        new_fields = set(expected.keys()) - existing_columns
 
         if new_fields:
             conn = await get_async_connection(self.db_config)
             async with conn:
                 async with conn.cursor() as cursor:
                     for field in new_fields:
-                        if field in FORENSIC_COLUMNS:
-                            field_type = FORENSIC_COLUMNS[field]
-                        elif field == "id":
-                            field_type = "SERIAL PRIMARY KEY"
-                        else:
-                            field_type = f"{get_sql_type(self.model.model_fields[field])} DEFAULT NULL"
-                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {field_type}"
+                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {expected[field]}"
                         await cursor.execute(alter_query)
                 await conn.commit()
