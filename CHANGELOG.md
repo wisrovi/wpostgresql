@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-17
+
+### Fixed
+- **PostgreSQL Reserved Keyword Quoting & Schema-Qualified Tables (`public.user`)**:
+  - Added `POSTGRES_RESERVED_KEYWORDS` (matching `pg_get_keywords()` `R`/`T` categories) and `quote_identifier()` in `metadata.py`, automatically quoting reserved table and column names (e.g., `"user"`, `"order"`, `"group"`).
+  - Added `split_schema_table()` so schema-qualified names like `public.user` validate cleanly, quote per segment (`public."user"`), and introspect `information_schema` / `pg_indexes` accurately (`table_schema` + `table_name`).
+  - Updated `resolve_foreign_key_sql` to support `"schema.table.col"` and quote reserved FK targets.
+
+---
+
 ## [1.6.1] - 2026-12-16
 
 ### Changed
