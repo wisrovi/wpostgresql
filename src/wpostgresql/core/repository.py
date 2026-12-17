@@ -17,6 +17,7 @@ from wpostgresql.core.connection import (
 )
 from wpostgresql.core.metadata import (
     ForensicColumnConfig,
+    quote_identifier,
     resolve_id_column,
     resolve_model_columns,
     validate_identifier,
@@ -558,11 +559,14 @@ class WPostgreSQL:
                 self.status_column, getattr(data, self.status_column, 1) or 1
             )
 
-        fields = ", ".join(data_dict.keys())
+        fields = ", ".join(quote_identifier(k) for k in data_dict.keys())
         placeholders = ", ".join(["%s"] * len(data_dict))
         values = tuple(data_dict.values())
 
-        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders}) RETURNING {self.id_column}"
+        query = (
+            f"INSERT INTO {quote_identifier(self.table_name)} ({fields}) "
+            f"VALUES ({placeholders}) RETURNING {quote_identifier(self.id_column)}"
+        )
         inserted_id = None
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -615,11 +619,11 @@ class WPostgreSQL:
             List[BaseModel]: A list of model instances populated from the database.
         """
         where_clause = (
-            f" WHERE {self.status_column} != 99"
+            f" WHERE {quote_identifier(self.status_column)} != 99"
             if (self.forensic and not include_deleted)
             else ""
         )
-        query = f"SELECT * FROM {self.table_name}{where_clause}"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}{where_clause}"
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
             cursor.execute(query)
             rows = cursor.fetchall()
@@ -643,15 +647,15 @@ class WPostgreSQL:
         values = []
 
         if self.forensic and not include_deleted and self.status_column not in filters:
-            conditions.append(f"{self.status_column} != %s")
+            conditions.append(f"{quote_identifier(self.status_column)} != %s")
             values.append(99)
 
         for key, val in filters.items():
-            conditions.append(f"{key} = %s")
+            conditions.append(f"{quote_identifier(key)} = %s")
             values.append(val)
 
         where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-        query = f"SELECT * FROM {self.table_name}{where_clause}"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}{where_clause}"
 
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
             cursor.execute(query, tuple(values))
@@ -682,9 +686,12 @@ class WPostgreSQL:
             data_dict[self.update_by_column] = user_id if user_id is not None else 1
             data_dict["update_in"] = datetime.now(timezone.utc)
 
-        fields = ", ".join(f"{key} = %s" for key in data_dict)
+        fields = ", ".join(f"{quote_identifier(key)} = %s" for key in data_dict)
         values = tuple(data_dict.values()) + (record_id,)
-        query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
+        query = (
+            f"UPDATE {quote_identifier(self.table_name)} SET {fields} "
+            f"WHERE {quote_identifier(self.id_column)} = %s"
+        )
 
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -714,8 +721,9 @@ class WPostgreSQL:
         if self.forensic and not hard:
             action_type = "SOFT_DELETE"
             query = (
-                f"UPDATE {self.table_name} SET {self.status_column} = 99, "
-                f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                f"UPDATE {quote_identifier(self.table_name)} SET {quote_identifier(self.status_column)} = 99, "
+                f"{quote_identifier(self.delete_by_column)} = %s, delete_in = %s "
+                f"WHERE {quote_identifier(self.id_column)} = %s"
             )
             now = datetime.now(timezone.utc)
             uid = user_id if user_id is not None else 1
@@ -726,7 +734,7 @@ class WPostgreSQL:
             )
         else:
             action_type = "HARD_DELETE"
-            query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
+            query = f"DELETE FROM {quote_identifier(self.table_name)} WHERE {quote_identifier(self.id_column)} = %s"
             values = (record_id,)
             new_data = None
 
@@ -766,16 +774,18 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {quote_identifier(self.status_column)} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
 
         if order_by:
-            validate_identifier(order_by)
-            order_clause = f" ORDER BY {order_by} {'DESC' if order_desc else 'ASC'}"
+            q_order = quote_identifier(order_by)
+            order_clause = f" ORDER BY {q_order} {'DESC' if order_desc else 'ASC'}"
         else:
             order_clause = ""
 
-        query = f"SELECT * FROM {self.table_name}{where_clause}{order_clause} LIMIT %s OFFSET %s"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}{where_clause}{order_clause} LIMIT %s OFFSET %s"
 
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
             cursor.execute(query, (limit, offset))
@@ -817,9 +827,11 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {quote_identifier(self.status_column)} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
-        query = f"SELECT COUNT(*) FROM {self.table_name}{where_clause}"
+        query = f"SELECT COUNT(*) FROM {quote_identifier(self.table_name)}{where_clause}"
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
             cursor.execute(query)
             result = cursor.fetchone()
@@ -844,22 +856,26 @@ class WPostgreSQL:
         if op_upper not in {"COUNT", "SUM", "AVG", "MIN", "MAX"}:
             raise ValueError(f"Invalid aggregation operation: {operation}")
 
-        if field != "*":
-            validate_identifier(field)
+        q_field = "*" if field == "*" else quote_identifier(field)
 
         where_clause = (
-            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {quote_identifier(self.status_column)} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
 
         if group_by:
-            validate_identifier(group_by)
-            query = f"SELECT {group_by}, {op_upper}({field}) as result FROM {self.table_name}{where_clause} GROUP BY {group_by}"
+            q_group = quote_identifier(group_by)
+            query = (
+                f"SELECT {q_group}, {op_upper}({q_field}) as result "
+                f"FROM {quote_identifier(self.table_name)}{where_clause} GROUP BY {q_group}"
+            )
             with get_connection(self.db_config) as conn, conn.cursor() as cursor:
                 cursor.execute(query)
                 rows = cursor.fetchall()
             return [{"group": r[0], "result": r[1]} for r in rows]
         else:
-            query = f"SELECT {op_upper}({field}) as result FROM {self.table_name}{where_clause}"
+            query = f"SELECT {op_upper}({q_field}) as result FROM {quote_identifier(self.table_name)}{where_clause}"
             with get_connection(self.db_config) as conn, conn.cursor() as cursor:
                 cursor.execute(query)
                 row = cursor.fetchone()
@@ -911,10 +927,10 @@ class WPostgreSQL:
                 )
             data_dicts.append(d)
 
-        fields = ", ".join(data_dicts[0].keys())
+        fields = ", ".join(quote_identifier(k) for k in data_dicts[0].keys())
         placeholders = ", ".join(["%s"] * len(data_dicts[0]))
 
-        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders})"
+        query = f"INSERT INTO {quote_identifier(self.table_name)} ({fields}) VALUES ({placeholders})"
 
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -948,9 +964,12 @@ class WPostgreSQL:
                     if self.forensic:
                         data_dict[self.update_by_column] = user_id if user_id is not None else 1
                         data_dict["update_in"] = datetime.now(timezone.utc)
-                    fields = ", ".join(f"{key} = %s" for key in data_dict)
+                    fields = ", ".join(f"{quote_identifier(key)} = %s" for key in data_dict)
                     values = tuple(data_dict.values()) + (record_id,)
-                    query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
+                    query = (
+                        f"UPDATE {quote_identifier(self.table_name)} SET {fields} "
+                        f"WHERE {quote_identifier(self.id_column)} = %s"
+                    )
                     cursor.execute(query, values)
                     total_updated += cursor.rowcount
             conn.commit()
@@ -980,8 +999,9 @@ class WPostgreSQL:
                 for record_id in record_ids:
                     if self.forensic and not hard:
                         query = (
-                            f"UPDATE {self.table_name} SET {self.status_column} = 99, "
-                            f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                            f"UPDATE {quote_identifier(self.table_name)} SET {quote_identifier(self.status_column)} = 99, "
+                            f"{quote_identifier(self.delete_by_column)} = %s, delete_in = %s "
+                            f"WHERE {quote_identifier(self.id_column)} = %s"
                         )
                         values = (
                             user_id if user_id is not None else 1,
@@ -989,7 +1009,7 @@ class WPostgreSQL:
                             record_id,
                         )
                     else:
-                        query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
+                        query = f"DELETE FROM {quote_identifier(self.table_name)} WHERE {quote_identifier(self.id_column)} = %s"
                         values = (record_id,)
                     cursor.execute(query, values)
             conn.commit()
@@ -1074,11 +1094,11 @@ class WPostgreSQL:
                 self.status_column, getattr(data, self.status_column, 1) or 1
             )
 
-        fields = ", ".join(data_dict.keys())
+        fields = ", ".join(quote_identifier(k) for k in data_dict.keys())
         placeholders = ", ".join(["%s"] * len(data_dict))
         values = tuple(data_dict.values())
 
-        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders})"
+        query = f"INSERT INTO {quote_identifier(self.table_name)} ({fields}) VALUES ({placeholders})"
         conn = await get_async_connection(self.db_config)
         async with conn:
             async with conn.cursor() as cursor:
@@ -1124,15 +1144,15 @@ class WPostgreSQL:
         values = []
 
         if self.forensic and not include_deleted and self.status_column not in filters:
-            conditions.append(f"{self.status_column} != %s")
+            conditions.append(f"{quote_identifier(self.status_column)} != %s")
             values.append(99)
 
         for key, val in filters.items():
-            conditions.append(f"{key} = %s")
+            conditions.append(f"{quote_identifier(key)} = %s")
             values.append(val)
 
         where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-        query = f"SELECT * FROM {self.table_name}{where_clause}"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}{where_clause}"
 
         conn = await get_async_connection(self.db_config)
         async with conn, conn.cursor() as cursor:
@@ -1159,9 +1179,12 @@ class WPostgreSQL:
             data_dict[self.update_by_column] = user_id if user_id is not None else 1
             data_dict["update_in"] = datetime.now(timezone.utc)
 
-        fields = ", ".join(f"{key} = %s" for key in data_dict)
+        fields = ", ".join(f"{quote_identifier(key)} = %s" for key in data_dict)
         values = tuple(data_dict.values()) + (record_id,)
-        query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
+        query = (
+            f"UPDATE {quote_identifier(self.table_name)} SET {fields} "
+            f"WHERE {quote_identifier(self.id_column)} = %s"
+        )
 
         conn = await get_async_connection(self.db_config)
         async with conn:
@@ -1181,8 +1204,9 @@ class WPostgreSQL:
         """
         if self.forensic and not hard:
             query = (
-                f"UPDATE {self.table_name} SET {self.status_column} = 99, "
-                f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                f"UPDATE {quote_identifier(self.table_name)} SET {quote_identifier(self.status_column)} = 99, "
+                f"{quote_identifier(self.delete_by_column)} = %s, delete_in = %s "
+                f"WHERE {quote_identifier(self.id_column)} = %s"
             )
             values = (
                 user_id if user_id is not None else 1,
@@ -1190,7 +1214,7 @@ class WPostgreSQL:
                 record_id,
             )
         else:
-            query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
+            query = f"DELETE FROM {quote_identifier(self.table_name)} WHERE {quote_identifier(self.id_column)} = %s"
             values = (record_id,)
 
         conn = await get_async_connection(self.db_config)
@@ -1221,16 +1245,18 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {quote_identifier(self.status_column)} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
 
         if order_by:
-            validate_identifier(order_by)
-            order_clause = f" ORDER BY {order_by} {'DESC' if order_desc else 'ASC'}"
+            q_order = quote_identifier(order_by)
+            order_clause = f" ORDER BY {q_order} {'DESC' if order_desc else 'ASC'}"
         else:
             order_clause = ""
 
-        query = f"SELECT * FROM {self.table_name}{where_clause}{order_clause} LIMIT %s OFFSET %s"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}{where_clause}{order_clause} LIMIT %s OFFSET %s"
 
         conn = await get_async_connection(self.db_config)
         async with conn, conn.cursor() as cursor:
@@ -1273,9 +1299,11 @@ class WPostgreSQL:
         """
         validate_identifier(self.table_name)
         where_clause = (
-            f" WHERE {self.status_column} != 99" if (self.forensic and not include_deleted) else ""
+            f" WHERE {quote_identifier(self.status_column)} != 99"
+            if (self.forensic and not include_deleted)
+            else ""
         )
-        query = f"SELECT COUNT(*) FROM {self.table_name}{where_clause}"
+        query = f"SELECT COUNT(*) FROM {quote_identifier(self.table_name)}{where_clause}"
         conn = await get_async_connection(self.db_config)
         async with conn, conn.cursor() as cursor:
             await cursor.execute(query)
@@ -1312,10 +1340,10 @@ class WPostgreSQL:
                 )
             data_dicts.append(d)
 
-        fields = ", ".join(data_dicts[0].keys())
+        fields = ", ".join(quote_identifier(k) for k in data_dicts[0].keys())
         placeholders = ", ".join(["%s"] * len(data_dicts[0]))
 
-        query = f"INSERT INTO {self.table_name} ({fields}) VALUES ({placeholders})"
+        query = f"INSERT INTO {quote_identifier(self.table_name)} ({fields}) VALUES ({placeholders})"
 
         conn = await get_async_connection(self.db_config)
         async with conn:
@@ -1351,9 +1379,12 @@ class WPostgreSQL:
                     if self.forensic:
                         data_dict[self.update_by_column] = user_id if user_id is not None else 1
                         data_dict["update_in"] = datetime.now(timezone.utc)
-                    fields = ", ".join(f"{key} = %s" for key in data_dict)
+                    fields = ", ".join(f"{quote_identifier(key)} = %s" for key in data_dict)
                     values = tuple(data_dict.values()) + (record_id,)
-                    query = f"UPDATE {self.table_name} SET {fields} WHERE {self.id_column} = %s"
+                    query = (
+                        f"UPDATE {quote_identifier(self.table_name)} SET {fields} "
+                        f"WHERE {quote_identifier(self.id_column)} = %s"
+                    )
                     await cursor.execute(query, values)
                     total_updated += cursor.rowcount
             await conn.commit()
@@ -1384,8 +1415,9 @@ class WPostgreSQL:
                 for record_id in record_ids:
                     if self.forensic and not hard:
                         query = (
-                            f"UPDATE {self.table_name} SET {self.status_column} = 99, "
-                            f"{self.delete_by_column} = %s, delete_in = %s WHERE {self.id_column} = %s"
+                            f"UPDATE {quote_identifier(self.table_name)} SET {quote_identifier(self.status_column)} = 99, "
+                            f"{quote_identifier(self.delete_by_column)} = %s, delete_in = %s "
+                            f"WHERE {quote_identifier(self.id_column)} = %s"
                         )
                         values = (
                             user_id if user_id is not None else 1,
@@ -1393,7 +1425,7 @@ class WPostgreSQL:
                             record_id,
                         )
                     else:
-                        query = f"DELETE FROM {self.table_name} WHERE {self.id_column} = %s"
+                        query = f"DELETE FROM {quote_identifier(self.table_name)} WHERE {quote_identifier(self.id_column)} = %s"
                         values = (record_id,)
                     await cursor.execute(query, values)
             conn.commit()
