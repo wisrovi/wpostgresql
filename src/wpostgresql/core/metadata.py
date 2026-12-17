@@ -7,18 +7,58 @@ from typing import Annotated, Any, Optional, Union, get_args, get_origin
 from wpostgresql.exceptions import SQLInjectionError
 from wpostgresql.types.sql_types import get_field_foreign_key
 
+POSTGRES_RESERVED_KEYWORDS = frozenset({
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc",
+    "asymmetric", "authorization", "binary", "both", "case", "cast", "check",
+    "collate", "collation", "column", "concurrently", "constraint", "create",
+    "cross", "current_catalog", "current_date", "current_role",
+    "current_schema", "current_time", "current_timestamp", "current_user",
+    "default", "deferrable", "desc", "distinct", "do", "else", "end",
+    "except", "false", "fetch", "for", "foreign", "freeze", "from", "full",
+    "grant", "group", "having", "ilike", "in", "initially", "inner",
+    "intersect", "into", "is", "isnull", "join", "lateral", "leading",
+    "left", "like", "limit", "localtime", "localtimestamp", "natural", "not",
+    "notnull", "null", "offset", "on", "only", "or", "order", "outer",
+    "overlaps", "placing", "primary", "references", "returning", "right",
+    "select", "session_user", "similar", "some", "symmetric", "table",
+    "tablesample", "then", "to", "trailing", "true", "union", "unique",
+    "user", "using", "variadic", "verbose", "when", "where", "window", "with",
+})
+
+
+_IDENT_PART_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
 
 def validate_identifier(identifier: str) -> None:
-    """Validate SQL identifier to prevent SQL injection.
+    """Validate SQL identifier (or schema.identifier) to prevent SQL injection.
 
     Args:
-        identifier: Table or column name to validate.
+        identifier: Table, schema.table, or column name to validate.
 
     Raises:
         SQLInjectionError: If identifier contains invalid characters.
     """
-    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", identifier):
+    parts = identifier.split(".")
+    if len(parts) > 2 or not all(_IDENT_PART_RE.match(p) for p in parts):
         raise SQLInjectionError(f"Invalid identifier: {identifier}")
+
+
+def quote_identifier(identifier: str) -> str:
+    """Validate and quote SQL identifier parts if they are PostgreSQL reserved keywords."""
+    validate_identifier(identifier)
+    quoted_parts = [
+        f'"{part}"' if part.lower() in POSTGRES_RESERVED_KEYWORDS else part
+        for part in identifier.split(".")
+    ]
+    return ".".join(quoted_parts)
+
+
+def split_schema_table(identifier: str) -> tuple[Optional[str], str]:
+    """Split a possibly schema-qualified table name into (schema, table)."""
+    if "." in identifier:
+        schema, table = identifier.split(".", 1)
+        return schema, table
+    return None, identifier
 
 
 def _unwrap_type(annotation: Any) -> Any:
