@@ -34,7 +34,10 @@ def resolve_foreign_key_sql(
         return None
 
     if isinstance(fk, str):
-        if "." in fk:
+        if fk.count(".") == 2:
+            schema, tbl_name, col = fk.split(".", 2)
+            tbl = f"{schema}.{tbl_name}"
+        elif "." in fk:
             tbl, col = fk.split(".", 1)
         else:
             tbl, col = fk, "id"
@@ -55,7 +58,9 @@ def resolve_foreign_key_sql(
     if "ONE_ONE" in ft_str or "1:1" in ft_str:
         extra_constraint = " UNIQUE"
 
-    return f"REFERENCES {tbl}({col}){extra_constraint}"
+    from wpostgresql.core.metadata import quote_identifier
+
+    return f"REFERENCES {quote_identifier(tbl)}({quote_identifier(col)}){extra_constraint}"
 
 
 def get_sql_type(
