@@ -23,7 +23,7 @@
         <img src="https://static.pepy.tech/personalized-badge/wpostgresql?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads">
     </a>
     <a href="https://github.com/wisrovi/wpostgresql/blob/main/LTS_POLICY.md">
-        <img src="https://img.shields.io/badge/version-1.6.2-green" alt="Current Version">
+        <img src="https://img.shields.io/badge/version-1.6.3-green" alt="Current Version">
     </a>
 </p>
 
@@ -432,7 +432,7 @@ PYTHONPATH=src pytest test/unit/
 
 | Metric | Status |
 |--------|--------|
-| Version | 1.6.2 |
+| Version | 1.6.3 |
 | Pylint Score | > 9.5 |
 | Bandit Security | Passing |
 | mypy Type Check | Passing |
