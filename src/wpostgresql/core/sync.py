@@ -4,7 +4,12 @@ import logging
 from typing import Callable, Optional
 
 from wpostgresql.core.connection import get_async_connection, get_connection
-from wpostgresql.core.metadata import ForensicColumnConfig, resolve_model_columns
+from wpostgresql.core.metadata import (
+    ForensicColumnConfig,
+    quote_identifier,
+    resolve_model_columns,
+    split_schema_table,
+)
 from wpostgresql.types.sql_types import get_field_foreign_key, get_sql_type
 
 logger = logging.getLogger(__name__)
@@ -91,7 +96,7 @@ def _build_create_field_defs(
                 sql_type = sql_type.replace("INTEGER", "SERIAL", 1)
             if "PRIMARY KEY" not in sql_type:
                 sql_type = f"{sql_type} PRIMARY KEY".strip()
-        field_defs.append(f"{field} {sql_type}")
+        field_defs.append(f"{quote_identifier(field)} {sql_type}")
 
     if forensic:
         present_fields = set(model.model_fields.keys())
@@ -99,7 +104,7 @@ def _build_create_field_defs(
             present_fields.add("id")
         for f_name, f_sql in _resolved_forensic_columns(column_config).items():
             if f_name not in present_fields:
-                field_defs.append(f"{f_name} {f_sql}")
+                field_defs.append(f"{quote_identifier(f_name)} {f_sql}")
 
     return field_defs
 
@@ -247,7 +252,7 @@ class TableSync:
         view_query = getattr(self.model, "__view_query__", None)
         view_name = getattr(self.model, "__view_name__", self.table_name)
         if view_query:
-            query = f"CREATE OR REPLACE VIEW {view_name} AS {view_query}"
+            query = f"CREATE OR REPLACE VIEW {quote_identifier(view_name)} AS {view_query}"
             with get_connection(self.db_config) as conn:
                 with conn.cursor() as cursor:
                     cursor.execute(query)
@@ -265,7 +270,7 @@ class TableSync:
         )
 
         fields = ", ".join(field_defs)
-        query = f"CREATE TABLE IF NOT EXISTS {self.table_name} ({fields})"
+        query = f"CREATE TABLE IF NOT EXISTS {quote_identifier(self.table_name)} ({fields})"
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(query)
@@ -275,11 +280,20 @@ class TableSync:
         """Sync the table with the Pydantic model, adding new columns if necessary."""
         if getattr(self.model, "__view_query__", None):
             return
-        query = (
-            "SELECT column_name FROM information_schema.columns WHERE table_name = %s"
-        )
+        schema, tbl = split_schema_table(self.table_name)
+        if schema:
+            query = (
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s"
+            )
+            params: tuple = (schema, tbl)
+        else:
+            query = (
+                "SELECT column_name FROM information_schema.columns WHERE table_name = %s"
+            )
+            params = (tbl,)
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
-            cursor.execute(query, (self.table_name,))
+            cursor.execute(query, params)
             rows = cursor.fetchall()
             existing_columns = {row[0] for row in rows}
 
@@ -304,7 +318,10 @@ class TableSync:
             with get_connection(self.db_config) as conn:
                 with conn.cursor() as cursor:
                     for field in new_fields:
-                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {expected[field]}"
+                        alter_query = (
+                            f"ALTER TABLE {quote_identifier(self.table_name)} "
+                            f"ADD COLUMN {quote_identifier(field)} {expected[field]}"
+                        )
                         cursor.execute(alter_query)
                 conn.commit()
 
@@ -314,14 +331,23 @@ class TableSync:
         Returns:
             True if the table exists, False otherwise.
         """
-        query = "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = %s)"
+        schema, tbl = split_schema_table(self.table_name)
+        if schema:
+            query = (
+                "SELECT EXISTS (SELECT FROM information_schema.tables "
+                "WHERE table_schema = %s AND table_name = %s)"
+            )
+            params: tuple = (schema, tbl)
+        else:
+            query = "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = %s)"
+            params = (tbl,)
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
-            cursor.execute(query, (self.table_name,))
+            cursor.execute(query, params)
             return cursor.fetchone()[0]
 
     def drop_table(self):
         """Drop the table from the database."""
-        query = f"DROP TABLE IF EXISTS {self.table_name} CASCADE"
+        query = f"DROP TABLE IF EXISTS {quote_identifier(self.table_name)} CASCADE"
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(query)
@@ -333,12 +359,21 @@ class TableSync:
         Returns:
             List of column names.
         """
-        query = (
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = %s ORDER BY ordinal_position"
-        )
+        schema, tbl = split_schema_table(self.table_name)
+        if schema:
+            query = (
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position"
+            )
+            params: tuple = (schema, tbl)
+        else:
+            query = (
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = %s ORDER BY ordinal_position"
+            )
+            params = (tbl,)
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
-            cursor.execute(query, (self.table_name,))
+            cursor.execute(query, params)
             return [row[0] for row in cursor.fetchall()]
 
     def create_index(
@@ -352,11 +387,15 @@ class TableSync:
             unique: Whether to create a unique index.
         """
         if index_name is None:
-            index_name = f"idx_{self.table_name}_{'_'.join(columns)}"
+            safe_tbl = self.table_name.replace(".", "_")
+            index_name = f"idx_{safe_tbl}_{'_'.join(columns)}"
 
-        columns_str = ", ".join(columns)
+        columns_str = ", ".join(quote_identifier(c) for c in columns)
         unique_str = "UNIQUE " if unique else ""
-        query = f"CREATE {unique_str}INDEX IF NOT EXISTS {index_name} ON {self.table_name} ({columns_str})"
+        query = (
+            f"CREATE {unique_str}INDEX IF NOT EXISTS {quote_identifier(index_name)} "
+            f"ON {quote_identifier(self.table_name)} ({columns_str})"
+        )
 
         with get_connection(self.db_config) as conn:
             with conn.cursor() as cursor:
@@ -381,9 +420,15 @@ class TableSync:
         Returns:
             List of dictionaries with index information.
         """
-        query = "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = %s"
+        schema, tbl = split_schema_table(self.table_name)
+        if schema:
+            query = "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s"
+            params: tuple = (schema, tbl)
+        else:
+            query = "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = %s"
+            params = (tbl,)
         with get_connection(self.db_config) as conn, conn.cursor() as cursor:
-            cursor.execute(query, (self.table_name,))
+            cursor.execute(query, params)
             return [{"name": row[0], "definition": row[1]} for row in cursor.fetchall()]
 
 
@@ -446,7 +491,7 @@ class AsyncTableSync:
         )
 
         fields = ", ".join(field_defs)
-        query = f"CREATE TABLE IF NOT EXISTS {self.table_name} ({fields})"
+        query = f"CREATE TABLE IF NOT EXISTS {quote_identifier(self.table_name)} ({fields})"
         conn = await get_async_connection(self.db_config)
         async with conn:
             async with conn.cursor() as cursor:
@@ -455,12 +500,21 @@ class AsyncTableSync:
 
     async def sync_with_model_async(self):
         """Sync the table with the Pydantic model, adding new columns if necessary (async)."""
-        query = (
-            "SELECT column_name FROM information_schema.columns WHERE table_name = %s"
-        )
+        schema, tbl = split_schema_table(self.table_name)
+        if schema:
+            query = (
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s"
+            )
+            params: tuple = (schema, tbl)
+        else:
+            query = (
+                "SELECT column_name FROM information_schema.columns WHERE table_name = %s"
+            )
+            params = (tbl,)
         conn = await get_async_connection(self.db_config)
         async with conn, conn.cursor() as cursor:
-            await cursor.execute(query, (self.table_name,))
+            await cursor.execute(query, params)
             rows = await cursor.fetchall()
             existing_columns = {row[0] for row in rows}
 
@@ -486,6 +540,9 @@ class AsyncTableSync:
             async with conn:
                 async with conn.cursor() as cursor:
                     for field in new_fields:
-                        alter_query = f"ALTER TABLE {self.table_name} ADD COLUMN {field} {expected[field]}"
+                        alter_query = (
+                            f"ALTER TABLE {quote_identifier(self.table_name)} "
+                            f"ADD COLUMN {quote_identifier(field)} {expected[field]}"
+                        )
                         await cursor.execute(alter_query)
                 await conn.commit()
