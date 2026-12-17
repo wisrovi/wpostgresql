@@ -253,3 +253,35 @@ def test_repository_crud_uses_resolved_columns_and_kill_switch(
     )
     assert db_killed.id_column == "id"
     assert db_killed.status_column == "status"
+
+
+def test_reserved_keyword_table_and_column_are_quoted(mock_db_config, mocker):
+    """Validate that PostgreSQL reserved keywords like 'user' are quoted in DDL and DML."""
+    from wpostgresql.core.metadata import quote_identifier
+
+    class User(BaseModel):
+        id_users: Optional[int] = Field(default=None, description="primary")
+        user: str
+        status_user: int = 1
+
+    assert quote_identifier("user") == '"user"'
+    assert quote_identifier("public.user") == 'public."user"'
+    assert quote_identifier("id_users") == "id_users"
+
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_cursor.fetchall.return_value = []
+    mock_cursor.fetchone.return_value = (1,)
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+    mock_conn.__enter__.return_value = mock_conn
+    mocker.patch("wpostgresql.core.sync.get_connection", return_value=mock_conn)
+    mocker.patch("wpostgresql.core.repository.get_connection", return_value=mock_conn)
+
+    db = WPostgreSQL(User, mock_db_config, forensic=True, auto_detect_forensic_columns=True)
+    db.insert(User(user="alice"), user_id=10)
+    db.delete(1, user_id=20)
+
+    executed = [call[0][0] for call in mock_cursor.execute.call_args_list]
+    assert any('CREATE TABLE IF NOT EXISTS "user"' in q and '"user" TEXT' in q for q in executed)
+    assert any('INSERT INTO "user" ("user"' in q for q in executed)
+    assert any('UPDATE "user" SET status_user = 99' in q for q in executed)
