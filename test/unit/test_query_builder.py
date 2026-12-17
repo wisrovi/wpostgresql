@@ -311,3 +311,22 @@ class TestQueryBuilderBuild:
         assert "OFFSET 20" in query
         assert values == (18, "NYC")
         logger.success("Full query test passed.")
+
+    def test_reserved_keywords_and_schema_table_quoting(self) -> None:
+        """Test QueryBuilder quotes reserved keywords and preserves schema prefixes."""
+        qb = (
+            QueryBuilder("public.user")
+            .where("user", "=", "alice")
+            .order_by("order", descending=True)
+        )
+        query, values = qb.build_select()
+        assert 'SELECT * FROM public."user"' in query
+        assert 'WHERE "user" = %s' in query
+        assert 'ORDER BY "order" DESC' in query
+        assert values == ("alice",)
+
+        count_q, _ = qb.build_count()
+        assert 'SELECT COUNT(*) FROM public."user"' in count_q
+
+        del_q, _ = qb.build_delete()
+        assert 'DELETE FROM public."user"' in del_q
