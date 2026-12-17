@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.3] - 2026-12-17
+
+### Fixed
+- **Reserved Keywords & Schema-Qualified Tables in `QueryBuilder` and `backup.py`**:
+  - `QueryBuilder` now uses centralized `validate_identifier()` and `quote_identifier()` to support `schema.table` (e.g., `public.user`) and quote reserved keywords without changing SQL for standard identifiers.
+  - `export_to_sql_script` and `export_to_sql_script_async` now quote reserved table/column names in generated DDL/DML scripts.
+  - `backup_to_sqlite` and `restore_from_sqlite` normalize schema-qualified table names (`public.user` -> `public__user`) while keeping standard table names unchanged for full backward compatibility.
+
+---
+
 ## [1.6.2] - 2026-12-17
 
 ### Fixed
