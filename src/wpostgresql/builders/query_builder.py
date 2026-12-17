@@ -1,15 +1,8 @@
 """Query builder for constructing SQL queries safely."""
 
-import re
 from typing import Any, Optional
 
-from wpostgresql.exceptions import SQLInjectionError
-
-
-def validate_identifier(identifier: str) -> None:
-    """Validate SQL identifier to prevent SQL injection."""
-    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", identifier):
-        raise SQLInjectionError(f"Invalid identifier: {identifier}")
+from wpostgresql.core.metadata import quote_identifier, validate_identifier
 
 
 class QueryBuilder:
@@ -49,10 +42,11 @@ class QueryBuilder:
         if operator.upper() == "IN" and not isinstance(value, (list, tuple)):
             raise ValueError("IN operator requires a list or tuple")
 
+        q_field = quote_identifier(field)
         if operator.upper() in ("IS NULL", "IS NOT NULL"):
-            self._where_clauses.append(f"{field} {operator.upper()}")
+            self._where_clauses.append(f"{q_field} {operator.upper()}")
         else:
-            self._where_clauses.append(f"{field} {operator} %s")
+            self._where_clauses.append(f"{q_field} {operator} %s")
             if operator.upper() == "IN":
                 self._where_values.extend(value)
             else:
@@ -109,14 +103,14 @@ class QueryBuilder:
         Returns:
             Tuple of (query_string, values).
         """
-        query = f"SELECT * FROM {self.table_name}"
+        query = f"SELECT * FROM {quote_identifier(self.table_name)}"
 
         if self._where_clauses:
             query += " WHERE " + " AND ".join(self._where_clauses)
 
         if self._order_by:
             direction = "DESC" if self._order_desc else "ASC"
-            query += f" ORDER BY {self._order_by} {direction}"
+            query += f" ORDER BY {quote_identifier(self._order_by)} {direction}"
 
         if self._limit_value is not None:
             query += f" LIMIT {self._limit_value}"
@@ -132,7 +126,7 @@ class QueryBuilder:
         Returns:
             Tuple of (query_string, values).
         """
-        query = f"SELECT COUNT(*) FROM {self.table_name}"
+        query = f"SELECT COUNT(*) FROM {quote_identifier(self.table_name)}"
 
         if self._where_clauses:
             query += " WHERE " + " AND ".join(self._where_clauses)
@@ -148,7 +142,7 @@ class QueryBuilder:
         if not self._where_clauses:
             raise ValueError("DELETE requires WHERE clause")
 
-        query = f"DELETE FROM {self.table_name}"
+        query = f"DELETE FROM {quote_identifier(self.table_name)}"
         query += " WHERE " + " AND ".join(self._where_clauses)
 
         return query, tuple(self._where_values)
