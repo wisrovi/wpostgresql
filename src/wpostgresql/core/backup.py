@@ -6,10 +6,17 @@ from typing import Any, Optional, Union
 
 import wsqlite
 
+from wpostgresql.core.metadata import quote_identifier
+
 
 def _resolve_repo_id_col(repo: Any) -> str:
     raw = getattr(repo, "id_column", "id")
     return raw if isinstance(raw, str) else "id"
+
+
+def _sqlite_safe_table_name(table_name: str) -> str:
+    """Normalize schema-qualified table names (e.g. 'public.user') for SQLite."""
+    return table_name.replace(".", "__") if "." in table_name else table_name
 
 
 def backup_to_sqlite(
@@ -30,7 +37,8 @@ def backup_to_sqlite(
     """
     records = repo.get_all()
     dest_path = Path(sqlite_path)
-    table_name = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    raw_table = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    table_name = _sqlite_safe_table_name(raw_table)
 
     if update:
         sqlite_db = wsqlite.WSQLite(
@@ -96,7 +104,8 @@ async def backup_to_sqlite_async(
     """
     records = await repo.get_all_async()
     dest_path = Path(sqlite_path)
-    table_name = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    raw_table = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    table_name = _sqlite_safe_table_name(raw_table)
 
     if update:
         sqlite_db = wsqlite.WSQLite(
@@ -205,6 +214,46 @@ async def backup_db_to_sqlite_async(
     return results
 
 
+def _append_model_sql_dump(lines: list[str], model: type, repo: Any, records: list[Any]) -> None:
+    """Append DDL and DML statements for a single model to the SQL script lines."""
+    from wpostgresql.types.sql_types import get_sql_type
+
+    table_name = repo.table_name
+    q_table = quote_identifier(table_name)
+    field_defs = [
+        f"{quote_identifier(field)} {get_sql_type(typ)}"
+        for field, typ in model.model_fields.items()
+    ]
+    ddl = f"CREATE TABLE IF NOT EXISTS {q_table} (\n  " + ",\n  ".join(field_defs) + "\n);"
+    lines.append(f"-- Table schema for {table_name}")
+    lines.append(ddl)
+    lines.append("")
+
+    if not records:
+        return
+
+    lines.append(f"-- Data dump for {table_name}")
+    for rec in records:
+        rec_dict = {k: v for k, v in rec.model_dump().items() if v is not None}
+        if not rec_dict:
+            continue
+        columns = ", ".join(quote_identifier(k) for k in rec_dict)
+        val_parts = []
+        for v in rec_dict.values():
+            if isinstance(v, (str, bytes)):
+                escaped = str(v).replace("'", "''")
+                val_parts.append(f"'{escaped}'")
+            elif v is None:
+                val_parts.append("NULL")
+            elif isinstance(v, bool):
+                val_parts.append("TRUE" if v else "FALSE")
+            else:
+                val_parts.append(str(v))
+        values_str = ", ".join(val_parts)
+        lines.append(f"INSERT INTO {q_table} ({columns}) VALUES ({values_str});")
+    lines.append("")
+
+
 def export_to_sql_script(
     models: list[type],
     db_config: dict,
@@ -221,47 +270,14 @@ def export_to_sql_script(
         str: Absolute path of the created SQL script.
     """
     from wpostgresql.core.repository import WPostgreSQL
-    from wpostgresql.types.sql_types import get_sql_type
 
     script_path = Path(sql_script_path)
     lines = ["-- WPostgreSQL Database Reconstruction Script", "-- Generated automatically\n"]
 
     for model in models:
         repo = WPostgreSQL(model, db_config)
-        table_name = repo.table_name
-
-        # Build CREATE TABLE DDL statement
-        field_defs = [
-            f"{field} {get_sql_type(typ)}" for field, typ in model.model_fields.items()
-        ]
-        ddl = f"CREATE TABLE IF NOT EXISTS {table_name} (\n  " + ",\n  ".join(field_defs) + "\n);"
-        lines.append(f"-- Table schema for {table_name}")
-        lines.append(ddl)
-        lines.append("")
-
-        # Build INSERT DML statements
         records = repo.get_all()
-        if records:
-            lines.append(f"-- Data dump for {table_name}")
-            for rec in records:
-                rec_dict = {k: v for k, v in rec.model_dump().items() if v is not None}
-                if not rec_dict:
-                    continue
-                columns = ", ".join(rec_dict.keys())
-                val_parts = []
-                for v in rec_dict.values():
-                    if isinstance(v, (str, bytes)):
-                        escaped = str(v).replace("'", "''")
-                        val_parts.append(f"'{escaped}'")
-                    elif v is None:
-                        val_parts.append("NULL")
-                    elif isinstance(v, bool):
-                        val_parts.append("TRUE" if v else "FALSE")
-                    else:
-                        val_parts.append(str(v))
-                values_str = ", ".join(val_parts)
-                lines.append(f"INSERT INTO {table_name} ({columns}) VALUES ({values_str});")
-            lines.append("")
+        _append_model_sql_dump(lines, model, repo, records)
 
     script_path.write_text("\n".join(lines), encoding="utf-8")
     return str(script_path.resolve())
@@ -283,45 +299,14 @@ async def export_to_sql_script_async(
         str: Absolute path of the created SQL script.
     """
     from wpostgresql.core.repository import WPostgreSQL
-    from wpostgresql.types.sql_types import get_sql_type
 
     script_path = Path(sql_script_path)
     lines = ["-- WPostgreSQL Database Reconstruction Script", "-- Generated automatically\n"]
 
     for model in models:
         repo = WPostgreSQL(model, db_config)
-        table_name = repo.table_name
-
-        field_defs = [
-            f"{field} {get_sql_type(typ)}" for field, typ in model.model_fields.items()
-        ]
-        ddl = f"CREATE TABLE IF NOT EXISTS {table_name} (\n  " + ",\n  ".join(field_defs) + "\n);"
-        lines.append(f"-- Table schema for {table_name}")
-        lines.append(ddl)
-        lines.append("")
-
         records = await repo.get_all_async()
-        if records:
-            lines.append(f"-- Data dump for {table_name}")
-            for rec in records:
-                rec_dict = {k: v for k, v in rec.model_dump().items() if v is not None}
-                if not rec_dict:
-                    continue
-                columns = ", ".join(rec_dict.keys())
-                val_parts = []
-                for v in rec_dict.values():
-                    if isinstance(v, (str, bytes)):
-                        escaped = str(v).replace("'", "''")
-                        val_parts.append(f"'{escaped}'")
-                    elif v is None:
-                        val_parts.append("NULL")
-                    elif isinstance(v, bool):
-                        val_parts.append("TRUE" if v else "FALSE")
-                    else:
-                        val_parts.append(str(v))
-                values_str = ", ".join(val_parts)
-                lines.append(f"INSERT INTO {table_name} ({columns}) VALUES ({values_str});")
-            lines.append("")
+        _append_model_sql_dump(lines, model, repo, records)
 
     script_path.write_text("\n".join(lines), encoding="utf-8")
     return str(script_path.resolve())
@@ -367,7 +352,8 @@ def restore_from_sqlite(
     else:
         repo = target
 
-    table_name = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    raw_table = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    table_name = _sqlite_safe_table_name(raw_table)
     sqlite_db = wsqlite.WSQLite(model=repo.model, db_path=str(dest_path), table_name=table_name)
     sqlite_records = sqlite_db.get_all()
 
@@ -429,7 +415,8 @@ async def restore_from_sqlite_async(
     else:
         repo = target
 
-    table_name = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    raw_table = getattr(repo, "table_name", getattr(repo.model, "__tablename__", repo.model.__name__.lower()))
+    table_name = _sqlite_safe_table_name(raw_table)
     sqlite_db = wsqlite.WSQLite(model=repo.model, db_path=str(dest_path), table_name=table_name)
     sqlite_records = sqlite_db.get_all()
 
