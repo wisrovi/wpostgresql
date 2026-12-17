@@ -97,3 +97,106 @@ def test_custom_forensic_multitable_end_to_end(tmp_path: Path):
     backup_db = tmp_path / "int_agent_backup.db"
     assert db[IntAgent].backup_to_sqlite(backup_db) == 1
     assert backup_db.exists()
+
+
+def test_reserved_keyword_user_table_and_column_in_forensic_mode():
+    """Verify real PostgreSQL handles reserved keyword 'user' as table and column in forensic mode."""
+
+    class User(BaseModel):
+        id_users: Optional[int] = Field(default=None, description="primary")
+        user: str
+        status_user: int = 1
+
+    cleanup_table('"user"')
+    try:
+        db = WPostgreSQL(
+            User,
+            DB_CONFIG,
+            forensic=True,
+            auto_detect_forensic_columns=True,
+        )
+        created = db.insert(User(user="william"), user_id=10)
+        assert created.id_users is not None
+
+        rows = db.get_by_field(user="william")
+        assert len(rows) == 1
+        assert rows[0].user == "william"
+
+        db.update(created.id_users, User(id_users=created.id_users, user="william2"), user_id=20)
+        assert db.get(created.id_users).user == "william2"
+
+        db.delete(created.id_users, user_id=30)
+        assert db.count() == 0
+        assert db.count(include_deleted=True) == 1
+    finally:
+        cleanup_table('"user"')
+
+
+def test_schema_qualified_public_user_in_forensic_mode():
+    """Verify real PostgreSQL handles __tablename__='public.user' in forensic mode."""
+
+    class PublicUser(BaseModel):
+        __tablename__ = "public.user"
+        id_users: Optional[int] = Field(default=None, description="primary")
+        user: str
+        status_user: int = 1
+
+    cleanup_table('public."user"')
+    try:
+        db = WPostgreSQL(
+            PublicUser,
+            DB_CONFIG,
+            forensic=True,
+            auto_detect_forensic_columns=True,
+        )
+        created = db.insert(PublicUser(user="schema_user"), user_id=10)
+        assert created.id_users is not None
+
+        # Re-initializing on existing public.user table must sync cleanly without error
+        db_reinit = WPostgreSQL(
+            PublicUser,
+            DB_CONFIG,
+            forensic=True,
+            auto_detect_forensic_columns=True,
+        )
+        assert db_reinit.count() == 1
+
+        db_reinit.delete(created.id_users, user_id=20)
+        assert db_reinit.count() == 0
+        assert db_reinit.count(include_deleted=True) == 1
+
+        # Also validate index & schema introspection methods on schema-qualified reserved table
+        db_reinit._sync.create_index(["user"])
+        cols = db_reinit._sync.get_columns()
+        assert "user" in cols
+        indexes = db_reinit._sync.get_indexes()
+        assert any("idx_public_user_user" in idx["name"] for idx in indexes)
+    finally:
+        cleanup_table('public."user"')
+
+
+def test_other_reserved_keywords_order_and_group():
+    """Verify real PostgreSQL handles other reserved keywords like 'order' and 'group'."""
+
+    class Order(BaseModel):
+        id_orders: Optional[int] = Field(default=None, description="primary")
+        group: str
+        select: int = 1
+        status_order: int = 1
+
+    cleanup_table('"order"')
+    try:
+        db = WPostgreSQL(
+            Order,
+            DB_CONFIG,
+            forensic=True,
+            auto_detect_forensic_columns=True,
+        )
+        created = db.insert(Order(group="vip", select=7), user_id=1)
+        assert created.id_orders is not None
+        assert db.get_by_field(group="vip")[0].select == 7
+        db.delete(created.id_orders, user_id=2)
+        assert db.count() == 0
+        assert db.count(include_deleted=True) == 1
+    finally:
+        cleanup_table('"order"')
