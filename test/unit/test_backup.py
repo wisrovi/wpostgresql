@@ -161,3 +161,28 @@ def test_backup_to_sqlite_empty_table(tmp_path):
             model=SampleModel, db_path=ANY, table_name="samplemodel", use_pool=False
         )
         mock_wsqlite_instance.insert_many.assert_not_called()
+
+
+def test_export_to_sql_script_quotes_reserved_and_normalizes_sqlite_table(tmp_path):
+    """Validate export_to_sql_script quotes reserved names and SQLite normalizes schema.table."""
+    from wpostgresql.core.backup import _sqlite_safe_table_name, export_to_sql_script
+
+    assert _sqlite_safe_table_name("users") == "users"
+    assert _sqlite_safe_table_name("public.user") == "public__user"
+
+    class PublicUser(BaseModel):
+        __tablename__ = "public.user"
+        id: int
+        user: str
+
+    sql_path = str(tmp_path / "reserved_dump.sql")
+    mock_repo = MagicMock(spec=WPostgreSQL)
+    mock_repo.table_name = "public.user"
+    mock_repo.get_all.return_value = [PublicUser(id=1, user="alice")]
+
+    with patch("wpostgresql.core.repository.WPostgreSQL", return_value=mock_repo):
+        result_path = export_to_sql_script([PublicUser], {}, sql_path)
+        content = open(result_path, encoding="utf-8").read()
+        assert 'CREATE TABLE IF NOT EXISTS public."user"' in content
+        assert '"user" TEXT' in content
+        assert 'INSERT INTO public."user" (id, "user") VALUES (1, \'alice\');' in content
