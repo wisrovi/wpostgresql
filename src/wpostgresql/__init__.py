@@ -59,7 +59,7 @@ from wpostgresql.exceptions import (
 from wpostgresql.types import ForeignType, Foreign_type
 from wpostgresql.views import view
 
-__version__ = "1.6.2"
+__version__ = "1.6.3"
 
 __all__ = [
     "WPostgreSQL",
